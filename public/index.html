@@ -687,8 +687,9 @@
     <h2>Voting progress</h2>
     <div id="hostVoteProgress" class="stat" style="margin:12px 0"></div>
     <div class="notice">
-      Only connected players need to vote. If someone leaves, the game can still finish.
+      Players who leave are removed automatically. You can reveal even if someone skipped voting.
     </div>
+    <div id="pendingVoters" class="muted small" style="margin-bottom:12px"></div>
 
     <div id="hostImposterPanelVote" class="host-secret">
       <strong>Host only — imposters</strong>
@@ -696,7 +697,7 @@
     </div>
 
     <div class="actions">
-      <button id="revealBtn" class="signal" type="button" disabled>Reveal results</button>
+      <button id="revealBtn" class="signal" type="button">Reveal results</button>
       <button id="hostRestartVoting" class="secondary" type="button">New round</button>
       <button id="hostExitVoting" class="ghost" type="button">Exit game</button>
     </div>
@@ -1001,7 +1002,18 @@ function renderVotingPhase() {
     show("hostVoting");
     $("hostVoteProgress").textContent =
       `${room.votesSubmitted} / ${room.votesNeeded} connected players voted`;
-    $("revealBtn").disabled = !room.allVotesSubmitted;
+    $("revealBtn").disabled = false;
+    $("revealBtn").textContent = room.allVotesSubmitted
+      ? "Reveal results"
+      : "Reveal results now";
+
+    const pending = room.pendingVoters || [];
+    $("pendingVoters").textContent = room.allVotesSubmitted
+      ? "Everyone still in the room has voted."
+      : pending.length
+        ? `Waiting on: ${pending.map(p => p.name).join(", ")} — or reveal without them.`
+        : "No connected voters left — you can reveal.";
+
     $("revealError").innerHTML = room.allVotesSubmitted
       ? `<div class="success">Everyone connected has voted. You can reveal.</div>`
       : "";
@@ -1326,7 +1338,20 @@ $("voteForm").addEventListener("submit", e => {
 });
 
 $("revealBtn").onclick = () => {
-  socket.emit("revealResults", room.code, res => {
+  if (!room) return;
+
+  const pending = room.pendingVoters || [];
+  if (!room.allVotesSubmitted) {
+    const names = pending.map(p => p.name).join(", ");
+    const ok = confirm(
+      pending.length
+        ? `${names} has not voted yet (or may have left). Reveal results anyway?`
+        : "Not everyone has voted. Reveal results with the votes you have?"
+    );
+    if (!ok) return;
+  }
+
+  socket.emit("revealResults", { code: room.code, force: true }, res => {
     if (!res.ok) {
       $("revealError").innerHTML = `<div class="error">${escapeHtml(res.error)}</div>`;
     }
