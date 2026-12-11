@@ -56,9 +56,86 @@ function allVotesIn(room) {
   return voters.every(p => room.votes.has(p.id));
 }
 
+function shuffleIds(ids) {
+  const list = [...ids];
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
+
+function clearSpeaking(room) {
+  room.speakingOrder = [];
+  room.speakingIndex = 0;
+  room.speakingDone = false;
+}
+
+function initSpeakingOrder(room) {
+  // Random order of current playable players (host is never included).
+  room.speakingOrder = shuffleIds(playablePlayers(room).map(p => p.id));
+  room.speakingIndex = 0;
+  room.speakingDone = room.speakingOrder.length === 0;
+}
+
+function speakingPayload(room) {
+  const order = (room.speakingOrder || [])
+    .map(id => {
+      const player = room.players.get(id);
+      return player ? { id: player.id, name: player.name } : null;
+    })
+    .filter(Boolean);
+
+  const done = Boolean(room.speakingDone) || order.length === 0;
+  const index = done
+    ? order.length
+    : Math.min(Math.max(room.speakingIndex || 0, 0), Math.max(order.length - 1, 0));
+  const current = !done && order[index] ? order[index] : null;
+
+  return {
+    speakingOrder: order,
+    speakingIndex: index,
+    speakingDone: done,
+    currentSpeaker: current
+  };
+}
+
+function removeFromSpeakingOrder(room, playerId) {
+  if (!Array.isArray(room.speakingOrder) || room.speakingOrder.length === 0) {
+    return;
+  }
+
+  const idx = room.speakingOrder.indexOf(playerId);
+  if (idx === -1) return;
+
+  room.speakingOrder.splice(idx, 1);
+
+  if (room.speakingOrder.length === 0) {
+    room.speakingIndex = 0;
+    room.speakingDone = true;
+    return;
+  }
+
+  if (room.speakingDone) {
+    room.speakingIndex = room.speakingOrder.length;
+    return;
+  }
+
+  // If the removed player was before the current speaker, shift the index back.
+  if (idx < room.speakingIndex) {
+    room.speakingIndex -= 1;
+  }
+
+  if (room.speakingIndex >= room.speakingOrder.length) {
+    room.speakingDone = true;
+    room.speakingIndex = room.speakingOrder.length;
+  }
+}
+
 function publicRoom(room, viewerId = null) {
   const voters = expectedVoters(room);
   const votesFromConnected = voters.filter(p => room.votes.has(p.id)).length;
+  const speaking = speakingPayload(room);
 
   return {
     code: room.code,
@@ -86,6 +163,10 @@ function publicRoom(room, viewerId = null) {
     allVotesSubmitted: allVotesIn(room),
     revealed: room.revealed,
     hasVoted: viewerId ? room.votes.has(viewerId) : false,
+    speakingOrder: speaking.speakingOrder,
+    speakingIndex: speaking.speakingIndex,
+    speakingDone: speaking.speakingDone,
+    currentSpeaker: speaking.currentSpeaker,
     hostImposters:
       viewerId === room.host
         ? [...room.assignments.entries()]
@@ -160,6 +241,7 @@ function removePlayer(room, playerId, reason = null) {
   room.players.delete(playerId);
   room.votes.delete(playerId);
   room.assignments.delete(playerId);
+  removeFromSpeakingOrder(room, playerId);
 
   // Drop votes that targeted the removed player so tallies stay valid.
   for (const [voterId, targets] of room.votes.entries()) {
@@ -226,6 +308,7 @@ function resetRound(room) {
   room.votes = new Map();
   room.revealed = false;
   room.result = null;
+  clearSpeaking(room);
 }
 
 function destroyRoom(room, message) {
@@ -289,7 +372,10 @@ io.on("connection", socket => {
       assignments: new Map(),
       votes: new Map(),
       revealed: false,
-      result: null
+      result: null,
+      speakingOrder: [],
+      speakingIndex: 0,
+      speakingDone: false
     };
 
     room.players.set(sessionId, {
@@ -448,9 +534,40 @@ io.on("connection", socket => {
     }
 
     room.phase = "playing";
+    initSpeakingOrder(room);
     for (const id of playableIds) sendSecretWord(room, id);
 
     cb?.({ ok: true });
+    emitRoom(room);
+  });
+
+  socket.on("nextSpeaker", (code, cb) => {
+    code = String(code || "").trim().toUpperCase();
+    const room = rooms.get(code);
+    if (!room) return error(cb, "Game not found.");
+    if (room.host !== socket.data.playerId) {
+      return error(cb, "Only the host can advance the speaking order.");
+    }
+    if (room.phase !== "playing") {
+      return error(cb, "Speaking order is only active during discussion.");
+    }
+    if (room.speakingDone) {
+      return error(cb, "Everyone has already spoken.");
+    }
+    if (!room.speakingOrder || room.speakingOrder.length === 0) {
+      room.speakingDone = true;
+      cb?.({ ok: true, room: publicRoom(room, socket.data.playerId) });
+      emitRoom(room);
+      return;
+    }
+
+    room.speakingIndex = (room.speakingIndex || 0) + 1;
+    if (room.speakingIndex >= room.speakingOrder.length) {
+      room.speakingDone = true;
+      room.speakingIndex = room.speakingOrder.length;
+    }
+
+    cb?.({ ok: true, room: publicRoom(room, socket.data.playerId) });
     emitRoom(room);
   });
 
@@ -469,6 +586,7 @@ io.on("connection", socket => {
     room.votes = new Map();
     room.revealed = false;
     room.result = null;
+    clearSpeaking(room);
 
     cb?.({ ok: true });
     emitRoom(room);
@@ -609,6 +727,7 @@ io.on("connection", socket => {
     room.votes = new Map();
     room.revealed = false;
     room.result = null;
+    clearSpeaking(room);
 
     io.to(room.code).emit(
       "roundStarting",
