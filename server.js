@@ -161,6 +161,9 @@ function publicRoom(room, viewerId = null) {
     votesSubmitted: votesFromConnected,
     votesNeeded: voters.length,
     allVotesSubmitted: allVotesIn(room),
+    pendingVoters: voters
+      .filter(p => !room.votes.has(p.id))
+      .map(p => ({ id: p.id, name: p.name })),
     revealed: room.revealed,
     hasVoted: viewerId ? room.votes.has(viewerId) : false,
     speakingOrder: speaking.speakingOrder,
@@ -632,7 +635,22 @@ io.on("connection", socket => {
     emitRoom(room);
   });
 
-  socket.on("revealResults", (code, cb) => {
+  socket.on("revealResults", (payload, cb) => {
+    // Backward compatible: revealResults(code, cb) or revealResults({ code, force }, cb)
+    let code;
+    let force = false;
+    if (typeof payload === "string") {
+      code = payload;
+    } else if (payload && typeof payload === "object") {
+      code = payload.code;
+      force = Boolean(payload.force);
+    }
+    // Older clients sometimes passed the callback as the first arg incorrectly.
+    if (typeof payload === "function") {
+      cb = payload;
+      return error(cb, "Game code required.");
+    }
+
     code = String(code || "").trim().toUpperCase();
     const room = rooms.get(code);
     if (!room) return error(cb, "Game not found.");
@@ -641,12 +659,22 @@ io.on("connection", socket => {
     }
     if (room.phase !== "voting") return error(cb, "Voting is not open.");
 
-    if (!allVotesIn(room)) {
-      return error(
-        cb,
-        "Wait until every connected player has voted. Players who left no longer block the game."
-      );
+    // Drop anyone who already disconnected so they cannot block reveal.
+    for (const player of [...room.players.values()]) {
+      if (player.id === room.host) continue;
+      if (!player.connected) {
+        removePlayer(room, player.id);
+      }
     }
+
+    // If the room was destroyed while cleaning disconnects, stop.
+    if (!rooms.has(code)) {
+      return error(cb, "Game not found.");
+    }
+
+    // Host can always reveal. Left/disconnected players are removed above and
+    // never block the game. `force` is accepted for older/newer clients alike.
+    void force;
 
     room.phase = "results";
     room.revealed = true;
@@ -674,10 +702,12 @@ io.on("connection", socket => {
         votes: counts[p.id] || 0,
         word: room.assignments.get(p.id),
         isImposter: imposters.includes(p.id),
-        connected: p.connected
+        connected: p.connected,
+        voted: room.votes.has(p.id)
       })),
       normalWord: room.normalWord,
-      imposterWords: room.imposterWords
+      imposterWords: room.imposterWords,
+      votesCounted: room.votes.size
     };
 
     io.to(room.code).emit("results", room.result);
@@ -767,11 +797,11 @@ io.on("connection", socket => {
 
     player.connected = false;
 
-    // During voting, a disconnect must not block the round.
-    // Drop their pending vote requirement immediately via connectedOnly counting,
-    // and remove their incomplete vote so progress stays accurate.
-    if (room.phase === "voting" && !room.votes.has(playerId)) {
-      // no-op: expectedVoters already ignores disconnected players
+    // During voting, remove leavers immediately so reveal is never blocked.
+    // Host still gets a reconnect grace period so a host blip does not end the game.
+    if (room.phase === "voting" && playerId !== room.host) {
+      removePlayer(room, playerId);
+      return;
     }
 
     scheduleDisconnectRemoval(room, playerId);
